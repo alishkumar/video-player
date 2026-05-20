@@ -10,17 +10,18 @@ import SwiftUI
 import UIKit
 
 struct PlayerLayerView: UIViewRepresentable {
-    @ObservedObject var viewModel: VideoPlayerViewModel
+    let player: AVPlayer
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
-        view.playerLayer.player = viewModel.player
-        viewModel.configurePictureInPicture(with: view.playerLayer)
+        view.playerLayer.player = player
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.playerLayer.player = viewModel.player
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
     }
 }
 

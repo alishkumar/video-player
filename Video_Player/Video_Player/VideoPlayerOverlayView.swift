@@ -31,20 +31,13 @@ struct VideoPlayerOverlayView: View {
             HStack {
                 Spacer()
 
-                controlButton(systemName: viewModel.pictureInPictureImageName, size: 20, dimension: 44) {
-                    viewModel.togglePictureInPicture()
-                    onControlInteraction()
-                }
-                .disabled(!viewModel.isPictureInPictureSupported)
-                .opacity(viewModel.isPictureInPictureSupported ? 1 : 0.45)
-
                 controlButton(systemName: viewModel.orientationImageName, size: 20, dimension: 44) {
                     viewModel.toggleOrientation()
                     onControlInteraction()
                 }
             }
-            .padding(.top, viewModel.isLandscapeMode ? 20 : 12)
-            .padding(.trailing, viewModel.isLandscapeMode ? 24 : 12)
+            .padding(.top, 12)
+            .padding(.trailing, 12)
 
             Spacer()
         }
@@ -84,7 +77,7 @@ struct VideoPlayerOverlayView: View {
 
                 Spacer()
             }
-            .padding(.horizontal, viewModel.isLandscapeMode ? 24 : 12)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
             ProgressView(value: viewModel.progress)

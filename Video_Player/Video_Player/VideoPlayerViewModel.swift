@@ -6,7 +6,6 @@
 //
 
 import AVFoundation
-import AVKit
 import SwiftUI
 import UIKit
 
@@ -16,24 +15,24 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
     @Published var progress: Double = 0
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
+    @Published var isLandscapeMode = false
     @Published var isPlaying = false
     @Published var hasEnded = false
-    @Published var isPictureInPictureActive = false
-    @Published var isLandscapeMode = false
+    @Published var isBuffering = false
+    @Published var playbackErrorMessage: String?
 
     let player = AVPlayer()
 
     private let videoURL = URL(string: "https://www.image2url.com/r2/default/videos/1779200164248-5deba42d-2f82-46fd-8d26-c16cc1e74cfc.mp4")
     private let volumeController = SystemVolumeController()
-    private var pipController: AVPictureInPictureController?
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
+    private var stalledObserver: NSObjectProtocol?
+    private var statusObserver: NSKeyValueObservation?
+    private var timeControlStatusObserver: NSKeyValueObservation?
     private var hasLoadedVideo = false
     private var volumeAtGestureStart: Float?
-
-    var isPictureInPictureSupported: Bool {
-        AVPictureInPictureController.isPictureInPictureSupported()
-    }
 
     var playPauseImageName: String {
         if hasEnded {
@@ -47,54 +46,37 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
         isLandscapeMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
     }
 
-    var pictureInPictureImageName: String {
-        isPictureInPictureActive ? "pip.exit" : "pip.enter"
-    }
-
     var timeText: String {
         "\(Self.formattedTime(currentTime))/\(Self.formattedTime(duration))"
     }
 
     func loadVideo() async {
-        guard !hasLoadedVideo, let videoURL else { return }
+        guard !hasLoadedVideo else { return }
+        guard let videoURL else {
+            playbackErrorMessage = "Video URL is not valid."
+            return
+        }
 
         hasLoadedVideo = true
+        playbackErrorMessage = nil
         setupAudioSession()
 
-        let asset = AVAsset(url: videoURL)
+        player.automaticallyWaitsToMinimizeStalling = true
 
-        do {
-            let _ = try await asset.load(.tracks)
+        let asset = AVURLAsset(url: videoURL)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 2
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
 
-            if let videoTrack = try await asset.loadTracks(withMediaType: .video).first {
-                let size = try await videoTrack.load(.naturalSize)
+        player.replaceCurrentItem(with: item)
+        observePlayerStatus()
+        observeItemStatus(for: item)
+        observePlaybackEnd(for: item)
+        observePlaybackFailure(for: item)
+        observePlaybackStall(for: item)
+        addPeriodicTimeObserver()
 
-                if size.width > 0, size.height > 0 {
-                    aspectRatio = size.width / size.height
-                }
-            }
-
-            let item = AVPlayerItem(asset: asset)
-            player.replaceCurrentItem(with: item)
-            duration = item.duration.seconds.isFinite ? item.duration.seconds : 0
-            observePlaybackEnd(for: item)
-            addPeriodicTimeObserver()
-        } catch {
-            print("Failed to load Video ->", error)
-        }
-    }
-
-    func configurePictureInPicture(with playerLayer: AVPlayerLayer) {
-        guard pipController == nil, AVPictureInPictureController.isPictureInPictureSupported() else {
-            return
-        }
-
-        guard let controller = AVPictureInPictureController(playerLayer: playerLayer) else {
-            return
-        }
-
-        controller.delegate = self
-        pipController = controller
+        await loadMetadata(from: asset)
     }
 
     func togglePlayPause() {
@@ -115,27 +97,24 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
     }
 
     func toggleOrientation() {
-        isLandscapeMode.toggle()
+        let targetOrientation: UIInterfaceOrientationMask = isLandscapeMode ? .portrait : .landscapeRight
 
-        let orientationMask: UIInterfaceOrientationMask = isLandscapeMode ? .landscapeRight : .portrait
-
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+        guard let windowScene = activeWindowScene() else {
+            playbackErrorMessage = "Orientation change is not available right now."
             return
         }
 
-        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: orientationMask)) { error in
-            print("Orientation update failed -> \(error)")
-        }
-    }
+        playbackErrorMessage = nil
+        isLandscapeMode.toggle()
 
-    func togglePictureInPicture() {
-        guard let pipController else { return }
-
-        if pipController.isPictureInPictureActive {
-            pipController.stopPictureInPicture()
-        } else {
-            pipController.startPictureInPicture()
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: targetOrientation)) { [weak self] error in
+            Task { @MainActor in
+                self?.isLandscapeMode.toggle()
+                print("Orientation update failed -> \(error)")
+            }
         }
+
+        windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
     func adjustVolume(for verticalTranslation: CGFloat) {
@@ -150,15 +129,14 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
         volumeAtGestureStart = nil
     }
 
-    func startPictureInPicture() {
-        guard let pipController, !pipController.isPictureInPictureActive else {
+    func play() {
+        guard player.currentItem != nil else {
+            playbackErrorMessage = "Video is not ready yet."
             return
         }
 
-        pipController.startPictureInPicture()
-    }
-
-    func play() {
+        playbackErrorMessage = nil
+        isBuffering = true
         player.play()
         isPlaying = true
     }
@@ -166,13 +144,13 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        isBuffering = false
     }
 
     private func restart() {
         hasEnded = false
         currentTime = 0
         progress = 0
-        isPlaying = true
 
         player.seek(to: .zero) { [weak self] _ in
             Task { @MainActor in
@@ -208,6 +186,73 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
         }
     }
 
+    private func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    }
+
+    private func loadMetadata(from asset: AVAsset) async {
+        do {
+            let assetDuration = try await asset.load(.duration)
+            duration = assetDuration.seconds.isFinite ? assetDuration.seconds : 0
+
+            if let videoTrack = try await asset.loadTracks(withMediaType: .video).first {
+                let size = try await videoTrack.load(.naturalSize)
+                let transform = try await videoTrack.load(.preferredTransform)
+                let transformedSize = size.applying(transform)
+                let width = abs(transformedSize.width)
+                let height = abs(transformedSize.height)
+
+                if width > 0, height > 0 {
+                    aspectRatio = width / height
+                }
+            }
+        } catch {
+            playbackErrorMessage = "Video metadata could not be loaded. Try checking the device internet connection."
+            print("Failed to load video metadata ->", error)
+        }
+    }
+
+    private func observeItemStatus(for item: AVPlayerItem) {
+        statusObserver?.invalidate()
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            Task { @MainActor in
+                switch observedItem.status {
+                case .readyToPlay:
+                    self?.playbackErrorMessage = nil
+                case .failed:
+                    self?.isPlaying = false
+                    self?.isBuffering = false
+                    self?.playbackErrorMessage = observedItem.error?.localizedDescription ?? "Video failed to load on this device."
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func observePlayerStatus() {
+        timeControlStatusObserver?.invalidate()
+        timeControlStatusObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                switch player.timeControlStatus {
+                case .playing:
+                    self?.isPlaying = true
+                    self?.isBuffering = false
+                case .paused:
+                    self?.isPlaying = false
+                    self?.isBuffering = false
+                case .waitingToPlayAtSpecifiedRate:
+                    self?.isBuffering = self?.isPlaying == true
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
     private func observePlaybackEnd(for item: AVPlayerItem) {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -221,6 +266,49 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
             Task { @MainActor in
                 self?.hasEnded = true
                 self?.isPlaying = false
+                self?.isBuffering = false
+            }
+        }
+    }
+
+    private func observePlaybackFailure(for item: AVPlayerItem) {
+        if let failureObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
+        }
+
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                self?.isPlaying = false
+                self?.isBuffering = false
+
+                if let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
+                    self?.playbackErrorMessage = error.localizedDescription
+                } else {
+                    self?.playbackErrorMessage = "Playback failed on this device."
+                }
+            }
+        }
+    }
+
+    private func observePlaybackStall(for item: AVPlayerItem) {
+        if let stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
+        }
+
+        stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard self?.isPlaying == true else { return }
+
+                self?.isBuffering = true
+                self?.player.play()
             }
         }
     }
@@ -273,26 +361,16 @@ final class VideoPlayerViewModel: NSObject, ObservableObject {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
-    }
-}
 
-extension VideoPlayerViewModel: AVPictureInPictureControllerDelegate {
-    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in
-            self.isPictureInPictureActive = true
+        if let failureObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
         }
-    }
 
-    nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in
-            self.isPictureInPictureActive = false
+        if let stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
         }
-    }
 
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        failedToStartPictureInPictureWithError error: any Error
-    ) {
-        print("Entering the PIP Mode failed", error)
+        statusObserver?.invalidate()
+        timeControlStatusObserver?.invalidate()
     }
 }

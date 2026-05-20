@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import UIKit
 
 struct ContentView: View {
     @StateObject private var viewModel = VideoPlayerViewModel()
@@ -14,32 +13,18 @@ struct ContentView: View {
     @State private var overlayHideTask: Task<Void, Never>?
 
     var body: some View {
-        GeometryReader { proxy in
-            VStack(spacing: 16) {
-                playerSurface
-                    .frame(
-                        width: viewModel.isLandscapeMode ? proxy.size.width : nil,
-                        height: viewModel.isLandscapeMode ? proxy.size.height : nil
-                    )
-                    .aspectRatio(viewModel.isLandscapeMode ? nil : viewModel.aspectRatio, contentMode: .fit)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.black)
-                    .ignoresSafeArea(edges: viewModel.isLandscapeMode ? .all : [])
+        VStack(spacing: 0) {
+            playerSurface
+                .aspectRatio(viewModel.aspectRatio, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(Color.black)
 
-                if !viewModel.isLandscapeMode {
-                    Spacer()
-                }
-            }
-            .padding(.top, viewModel.isLandscapeMode ? 0 : 1)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black.ignoresSafeArea())
+            Spacer(minLength: 0)
         }
-        .statusBarHidden(viewModel.isLandscapeMode)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
         .task {
             await viewModel.loadVideo()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            viewModel.startPictureInPicture()
         }
         .onDisappear {
             overlayHideTask?.cancel()
@@ -48,14 +33,33 @@ struct ContentView: View {
 
     private var playerSurface: some View {
         ZStack {
-            PlayerLayerView(viewModel: viewModel)
-                .opacity(viewModel.isPictureInPictureActive ? 0 : 1)
+            PlayerLayerView(player: viewModel.player)
 
             if isOverlayVisible {
                 VideoPlayerOverlayView(
                     viewModel: viewModel,
                     onControlInteraction: scheduleOverlayHideIfNeeded
                 )
+            }
+
+            if viewModel.isBuffering {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.2)
+                    .padding(16)
+                    .background(.black.opacity(0.6), in: Circle())
+            }
+
+            if let playbackErrorMessage = viewModel.playbackErrorMessage {
+                Text(playbackErrorMessage)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                    .padding()
             }
         }
         .contentShape(Rectangle())
@@ -74,10 +78,6 @@ struct ContentView: View {
     }
 
     private func handleVideoTap() {
-        if viewModel.isPlaying {
-            viewModel.pause()
-        }
-
         showOverlay()
     }
 
